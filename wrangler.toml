@@ -1,0 +1,9 @@
+name = "Music-library-and-playlist-management"
+main = "index.html"
+compatibility_date = "2025-01-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "db"
+database_id = "
+3cc80ae2-4121-4b60-8eed-01a8ac976ffb"
