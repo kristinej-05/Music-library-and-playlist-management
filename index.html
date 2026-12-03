@@ -89,6 +89,11 @@ label { display: block; font-size: 13px; font-weight: 500; color: var(--muted); 
 .pl-item:hover { background: var(--bg); }
 .pl-item[aria-current="true"] { background: var(--accent-soft); border-color: var(--accent); }
 .pl-item small { color: var(--muted); white-space: nowrap; }
+.pl-actions { display: flex; gap: 6px; padding: 2px 10px 6px; }
+.pl-edit { display: flex; gap: 6px; flex-wrap: wrap; padding: 4px 0; }
+.pl-edit input { flex: 1 1 100%; }
+.row-actions { display: flex; gap: 6px; white-space: nowrap; }
+td input { min-width: 90px; padding: 5px 8px; }
 .row { display: flex; gap: 8px; }
 .row input { min-width: 0; }
 .table-wrap { overflow-x: auto; margin-bottom: 16px; }
@@ -270,7 +275,38 @@ function render() {
     const c = document.createElement("small"); c.textContent = count + (count === 1 ? " song" : " songs");
     b.append(n, c);
     b.onclick = () => { selectedPlaylist = p.Playlist_id; render(); };
-    li.appendChild(b); list.appendChild(li);
+    li.appendChild(b);
+    const act = document.createElement("div"); act.className = "pl-actions";
+    const up = document.createElement("button"); up.type = "button"; up.className = "btn ghost small"; up.textContent = "Update";
+    up.onclick = () => {
+      li.textContent = "";
+      const box = document.createElement("div"); box.className = "pl-edit";
+      const inp = document.createElement("input"); inp.value = p.Playlist_name; inp.setAttribute("aria-label", "Playlist name");
+      const save = document.createElement("button"); save.type = "button"; save.className = "btn small"; save.textContent = "Save";
+      const cancel = document.createElement("button"); cancel.type = "button"; cancel.className = "btn ghost small"; cancel.textContent = "Cancel";
+      save.onclick = () => {
+        const name = inp.value.trim(); if (!name) { inp.focus(); return; }
+        const d = loadDb(); const row = d.PLAYLIST.find((x) => x.Playlist_id === p.Playlist_id);
+        if (row) row.Playlist_name = name; saveDb(d); render();
+      };
+      cancel.onclick = () => render();
+      inp.onkeydown = (e) => { if (e.key === "Enter") save.click(); if (e.key === "Escape") cancel.click(); };
+      box.append(inp, save, cancel); li.appendChild(box); inp.focus(); inp.select();
+    };
+    const dl = document.createElement("button"); dl.type = "button"; dl.className = "btn danger small"; dl.textContent = "Delete";
+    dl.onclick = () => {
+      if (dl.dataset.armed !== "1") { dl.dataset.armed = "1"; dl.textContent = "Tap again to confirm"; return; }
+      const d = loadDb();
+      d.SONG = d.SONG.filter((x) => x.Playlist_id !== p.Playlist_id);
+      d.PLAYLIST = d.PLAYLIST.filter((x) => x.Playlist_id !== p.Playlist_id);
+      saveDb(d);
+      if (selectedPlaylist === p.Playlist_id) {
+        const rest = d.PLAYLIST.filter((x) => x.User_id === currentUser.User_id);
+        selectedPlaylist = rest.length ? rest[0].Playlist_id : null;
+      }
+      render();
+    };
+    act.append(up, dl); li.appendChild(act); list.appendChild(li);
   });
   renderSongs(db, mine);
 }
@@ -316,9 +352,34 @@ function renderSongs(db, mine) {
         const td = document.createElement("td"); if (i === 0) td.className = "id"; td.textContent = v || ""; tr.appendChild(td);
       });
       const td = document.createElement("td");
-      const rm = document.createElement("button"); rm.className = "btn danger small"; rm.type = "button"; rm.textContent = "Remove";
-      rm.onclick = () => { const d = loadDb(); d.SONG = d.SONG.filter((x) => x.Song_id !== s.Song_id); saveDb(d); render(); };
-      td.appendChild(rm); tr.appendChild(td); tb.appendChild(tr);
+      const acts = document.createElement("div"); acts.className = "row-actions";
+      const up = document.createElement("button"); up.className = "btn ghost small"; up.type = "button"; up.textContent = "Update";
+      up.onclick = () => {
+        tr.textContent = "";
+        const idTd = document.createElement("td"); idTd.className = "id"; idTd.textContent = s.Song_id; tr.appendChild(idTd);
+        const inputs = [["Song title", s.Song_title], ["Artist", s.Artist], ["Genre", s.Genre]].map(([label, val]) => {
+          const c = document.createElement("td"); const i = document.createElement("input");
+          i.value = val || ""; i.setAttribute("aria-label", label); c.appendChild(i); tr.appendChild(c); return i;
+        });
+        const aTd = document.createElement("td"); const box = document.createElement("div"); box.className = "row-actions";
+        const save = document.createElement("button"); save.className = "btn small"; save.type = "button"; save.textContent = "Save";
+        const cancel = document.createElement("button"); cancel.className = "btn ghost small"; cancel.type = "button"; cancel.textContent = "Cancel";
+        save.onclick = () => {
+          if (!inputs[0].value.trim()) { inputs[0].focus(); return; }
+          const d = loadDb(); const row = d.SONG.find((x) => x.Song_id === s.Song_id);
+          if (row) { row.Song_title = inputs[0].value.trim(); row.Artist = inputs[1].value.trim(); row.Genre = inputs[2].value.trim(); }
+          saveDb(d); render();
+        };
+        cancel.onclick = () => render();
+        inputs.forEach((i) => (i.onkeydown = (e) => { if (e.key === "Enter") save.click(); if (e.key === "Escape") cancel.click(); }));
+        box.append(save, cancel); aTd.appendChild(box); tr.appendChild(aTd); inputs[0].focus();
+      };
+      const rm = document.createElement("button"); rm.className = "btn danger small"; rm.type = "button"; rm.textContent = "Delete";
+      rm.onclick = () => {
+        if (rm.dataset.armed !== "1") { rm.dataset.armed = "1"; rm.textContent = "Tap again to confirm"; return; }
+        const d = loadDb(); d.SONG = d.SONG.filter((x) => x.Song_id !== s.Song_id); saveDb(d); render();
+      };
+      acts.append(up, rm); td.appendChild(acts); tr.appendChild(td); tb.appendChild(tr);
     });
     t.appendChild(tb); wrap.appendChild(t);
   }
