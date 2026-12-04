@@ -124,8 +124,8 @@ td.id { color: var(--muted); font-variant-numeric: tabular-nums; width: 48px; }
       <button class="tab" role="tab" id="tab-register" aria-selected="false" type="button">Register</button>
     </div>
     <form id="auth-form" autocomplete="on">
-      <div class="field"><label for="f-username">Username</label><input id="f-username" autocomplete="username" required></div>
-      <div class="field reg" hidden><label for="f-email">Email</label><input id="f-email" type="email" autocomplete="email"></div>
+      <div class="field reg" hidden><label for="f-username">Username</label><input id="f-username" autocomplete="username"></div>
+      <div class="field"><label for="f-email">Email</label><input id="f-email" type="email" autocomplete="email" required></div>
       <div class="field reg" hidden>
         <label for="f-gender">Gender</label>
         <select id="f-gender"><option>Female</option><option>Male</option><option>Non-binary</option><option>Prefer not to say</option></select>
@@ -134,7 +134,6 @@ td.id { color: var(--muted); font-variant-numeric: tabular-nums; width: 48px; }
       <p class="msg" id="auth-msg" role="alert"></p>
       <button class="btn" id="auth-submit" type="submit" style="width:100%">Log in</button>
     </form>
-    <div class="demo">Example account: <strong>demo</strong> / <strong>demo1234</strong></div>
   </section>
 
   <!-- Workspace -->
@@ -143,6 +142,8 @@ td.id { color: var(--muted); font-variant-numeric: tabular-nums; width: 48px; }
       <h1>Music Library</h1>
       <div class="who"><span class="note" id="who"></span><button class="btn ghost small" id="logout" type="button">Log out</button></div>
     </div>
+    <p class="msg" id="app-msg" role="alert"></p>
+    <button class="btn" id="import" type="button" hidden style="margin-bottom:16px">Import records saved in this browser</button>
     <div class="grid">
       <div class="panel">
         <h2>My playlists</h2>
@@ -156,10 +157,10 @@ td.id { color: var(--muted); font-variant-numeric: tabular-nums; width: 48px; }
     </div>
     <details class="schema">
       <summary>Database tables</summary>
-      <pre>USER(User_id PK, Username, Email, Gender, Password_hash, Password_salt)
+      <pre>USERS(User_id PK, Username, Gender)  -- email and password are kept by Supabase Auth
 PLAYLIST(Playlist_id PK, User_id FK, Playlist_name, Date_created)
 SONG(Song_id PK, Playlist_id FK, Song_title, Artist, Genre)</pre>
-      <p class="note">Data is saved in this browser only. It is not shared with other devices or people.</p>
+      <p class="note">Data is saved in Supabase. Each account sees only its own playlists and songs.</p>
     </details>
   </section>
 </div>
@@ -168,7 +169,7 @@ SONG(Song_id PK, Playlist_id FK, Song_title, Artist, Genre)</pre>
 <script>
 // ====== STEP: PASTE YOUR SUPABASE DETAILS HERE ======
 const SUPABASE_URL="https://csvskajqkpwtnxlzufgc.supabase.co";
-const SUPABASE_KEY="sb_publishable_KMd-7BE0uiintZ45NNo_eQ_fr3C3mcU";
+const SUPABASE_KEY="PASTE_YOUR_ANON_PUBLIC_KEY";
 // ====================================================
 </script>
 
@@ -177,80 +178,87 @@ const KEY = "musiclib.db.v1";
 const $ = (id) => document.getElementById(id);
 let mode = "login", currentUser = null, selectedPlaylist = null;
 
-/* ---------- Database (three tables, saved in this browser) ---------- */
-let memoryDb = null;
-function loadDb() {
-  try {
-    const raw = localStorage.getItem(KEY);
-    if (raw) return JSON.parse(raw);
-  } catch (e) {}
-  return memoryDb || { USER: [], PLAYLIST: [], SONG: [], seq: { USER: 0, PLAYLIST: 0, SONG: 0 } };
+/* ---------- Database (Supabase) ---------- */
+const sb = window.supabase ? window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY) : null;
+let cache = { PLAYLIST: [], SONG: [] };
+const loadDb = () => cache;
+const cap = (row) => Object.fromEntries(Object.entries(row).map(([k, v]) => [k[0].toUpperCase() + k.slice(1), v]));
+async function check(query) { const { data, error } = await query; if (error) throw error; return data; }
+async function fetchAll(table, id) {
+  const all = [];
+  for (let from = 0; ; from += 1000) {
+    const rows = await check(sb.from(table).select("*").order(id).range(from, from + 999));
+    all.push(...rows.map(cap));
+    if (rows.length < 1000) return all;
+  }
 }
-function saveDb(db) {
-  memoryDb = db;
-  try { localStorage.setItem(KEY, JSON.stringify(db)); } catch (e) {}
+async function refresh() {
+  cache = { PLAYLIST: await fetchAll("playlist", "playlist_id"), SONG: await fetchAll("song", "song_id") };
 }
-function insert(db, table, row) {
-  db.seq[table] += 1;
-  const idField = { USER: "User_id", PLAYLIST: "Playlist_id", SONG: "Song_id" }[table];
-  row[idField] = db.seq[table];
-  db[table].push(row);
-  return row;
-}
-
-/* ---------- Passwords: salted PBKDF2 hash ---------- */
-const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
-async function hashPassword(password, saltHex) {
-  const salt = saltHex ? Uint8Array.from(saltHex.match(/../g).map((h) => parseInt(h, 16))) : crypto.getRandomValues(new Uint8Array(16));
-  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveBits"]);
-  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: 100000 }, key, 256);
-  return { hash: hex(bits), salt: hex(salt) };
+const appMsg = (text, ok) => { const el = $("app-msg"); el.textContent = text; el.className = "msg" + (ok ? " ok" : ""); };
+/* Run a change, then reload from the database. */
+async function change(work) {
+  appMsg("");
+  try { const result = await work(); await refresh(); render(); return result === undefined ? true : result; }
+  catch (e) { appMsg("Not saved: " + e.message); return false; }
 }
 
+/* ---------- Accounts (Supabase Auth) ---------- */
 async function register(username, email, gender, password) {
-  const db = loadDb();
-  const u = username.trim().toLowerCase();
-  if (db.USER.some((x) => x.Username.toLowerCase() === u)) throw new Error("That username is taken.");
-  if (db.USER.some((x) => x.Email.toLowerCase() === email.trim().toLowerCase())) throw new Error("That email is already registered.");
-  const { hash, salt } = await hashPassword(password);
-  const user = insert(db, "USER", { Username: username.trim(), Email: email.trim(), Gender: gender, Password_hash: hash, Password_salt: salt });
-  saveDb(db);
-  return user;
+  const data = await check(sb.auth.signUp({ email: email.trim(), password, options: { data: { username: username.trim(), gender } } }));
+  return data;
 }
-async function login(username, password) {
-  const db = loadDb();
-  const user = db.USER.find((x) => x.Username.toLowerCase() === username.trim().toLowerCase());
-  if (!user) throw new Error("Wrong username or password.");
-  const { hash } = await hashPassword(password, user.Password_salt);
-  if (hash !== user.Password_hash) throw new Error("Wrong username or password.");
-  return user;
+async function login(email, password) {
+  return (await check(sb.auth.signInWithPassword({ email: email.trim(), password }))).user;
 }
-async function seedDemo() {
-  const db = loadDb();
-  if (db.USER.length) return;
-  const { hash, salt } = await hashPassword("demo1234");
-  const user = insert(db, "USER", { Username: "demo", Email: "demo@example.com", Gender: "Prefer not to say", Password_hash: hash, Password_salt: salt });
-  const pl = insert(db, "PLAYLIST", { User_id: user.User_id, Playlist_name: "Example playlist", Date_created: today() });
-  insert(db, "SONG", { Playlist_id: pl.Playlist_id, Song_title: "Example song one", Artist: "Example artist", Genre: "Pop" });
-  insert(db, "SONG", { Playlist_id: pl.Playlist_id, Song_title: "Example song two", Artist: "Example artist", Genre: "Rock" });
-  saveDb(db);
+
+/* ---------- Old records saved in this browser ---------- */
+function oldRecords() {
+  try {
+    const old = JSON.parse(localStorage.getItem(KEY));
+    const mine = old.USER.filter((u) => u.Username !== "demo" &&
+      (u.Email.toLowerCase() === currentUser.email.toLowerCase() || u.Username.toLowerCase() === currentUser.name.toLowerCase())).map((u) => u.User_id);
+    const lists = old.PLAYLIST.filter((p) => mine.includes(p.User_id));
+    return lists.length && !localStorage.getItem(KEY + ".imported." + currentUser.id) ? { lists, songs: old.SONG } : null;
+  } catch (e) { return null; }
+}
+async function importOld() {
+  const old = oldRecords(); if (!old) return;
+  $("import").disabled = true;
+  await change(async () => {
+    for (const p of old.lists) {
+      const row = await check(sb.from("playlist").insert({ playlist_name: p.Playlist_name, date_created: p.Date_created }).select().single());
+      const songs = old.songs.filter((s) => s.Playlist_id === p.Playlist_id)
+        .map((s) => ({ playlist_id: row.playlist_id, song_title: s.Song_title, artist: s.Artist, genre: s.Genre }));
+      if (songs.length) {
+        const { error } = await sb.from("song").insert(songs);
+        if (error) { await sb.from("playlist").delete().eq("playlist_id", row.playlist_id); throw error; }
+      }
+      /* remember progress so a retry does not duplicate this playlist */
+      const all = JSON.parse(localStorage.getItem(KEY));
+      all.PLAYLIST = all.PLAYLIST.filter((x) => x.Playlist_id !== p.Playlist_id);
+      localStorage.setItem(KEY + ".backup." + p.Playlist_id, JSON.stringify({ playlist: p, songs }));
+      localStorage.setItem(KEY, JSON.stringify(all));
+      selectedPlaylist = row.playlist_id;
+    }
+  });
+  $("import").disabled = false; $("import").hidden = !oldRecords();
 }
 const today = () => new Date().toISOString().slice(0, 10);
 
 /* ---------- Views ---------- */
 function showAuth() {
-  currentUser = null; selectedPlaylist = null;
-  try { sessionStorage.removeItem("musiclib.session"); } catch (e) {}
+  currentUser = null; selectedPlaylist = null; cache = { PLAYLIST: [], SONG: [] };
   $("app-view").hidden = true; $("auth-view").hidden = false;
 }
-function showApp(user) {
-  currentUser = user;
-  try { sessionStorage.setItem("musiclib.session", String(user.User_id)); } catch (e) {}
+async function showApp(user) {
+  currentUser = { id: user.id, email: user.email, name: (user.user_metadata && user.user_metadata.username) || user.email };
   $("auth-view").hidden = true; $("app-view").hidden = false;
-  $("who").textContent = "Signed in as " + user.Username;
-  const db = loadDb();
-  const mine = db.PLAYLIST.filter((p) => p.User_id === user.User_id);
-  selectedPlaylist = mine.length ? mine[0].Playlist_id : null;
+  $("who").textContent = "Signed in as " + currentUser.name;
+  appMsg("");
+  try { await refresh(); } catch (e) { appMsg("Could not load your records: " + e.message); }
+  selectedPlaylist = cache.PLAYLIST.length ? cache.PLAYLIST[0].Playlist_id : null;
+  $("import").hidden = !oldRecords();
   render();
 }
 function setMode(m) {
@@ -258,7 +266,7 @@ function setMode(m) {
   $("tab-login").setAttribute("aria-selected", m === "login");
   $("tab-register").setAttribute("aria-selected", m === "register");
   document.querySelectorAll(".reg").forEach((el) => (el.hidden = m === "login"));
-  $("f-email").required = m === "register";
+  $("f-username").required = m === "register";
   $("f-password").autocomplete = m === "login" ? "current-password" : "new-password";
   $("auth-submit").textContent = m === "login" ? "Log in" : "Create account";
   $("auth-msg").textContent = "";
@@ -267,7 +275,7 @@ function msg(text, ok) { const el = $("auth-msg"); el.textContent = text; el.cla
 
 function render() {
   const db = loadDb();
-  const mine = db.PLAYLIST.filter((p) => p.User_id === currentUser.User_id);
+  const mine = db.PLAYLIST.filter((p) => p.User_id === currentUser.id);
   const list = $("pl-list");
   list.textContent = "";
   if (!mine.length) {
@@ -294,8 +302,7 @@ function render() {
       const cancel = document.createElement("button"); cancel.type = "button"; cancel.className = "btn ghost small"; cancel.textContent = "Cancel";
       save.onclick = () => {
         const name = inp.value.trim(); if (!name) { inp.focus(); return; }
-        const d = loadDb(); const row = d.PLAYLIST.find((x) => x.Playlist_id === p.Playlist_id);
-        if (row) row.Playlist_name = name; saveDb(d); render();
+        change(() => check(sb.from("playlist").update({ playlist_name: name }).eq("playlist_id", p.Playlist_id)));
       };
       cancel.onclick = () => render();
       inp.onkeydown = (e) => { if (e.key === "Enter") save.click(); if (e.key === "Escape") cancel.click(); };
@@ -304,15 +311,13 @@ function render() {
     const dl = document.createElement("button"); dl.type = "button"; dl.className = "btn danger small"; dl.textContent = "Delete";
     dl.onclick = () => {
       if (dl.dataset.armed !== "1") { dl.dataset.armed = "1"; dl.textContent = "Tap again to confirm"; return; }
-      const d = loadDb();
-      d.SONG = d.SONG.filter((x) => x.Playlist_id !== p.Playlist_id);
-      d.PLAYLIST = d.PLAYLIST.filter((x) => x.Playlist_id !== p.Playlist_id);
-      saveDb(d);
-      if (selectedPlaylist === p.Playlist_id) {
-        const rest = d.PLAYLIST.filter((x) => x.User_id === currentUser.User_id);
-        selectedPlaylist = rest.length ? rest[0].Playlist_id : null;
-      }
-      render();
+      change(async () => {
+        await check(sb.from("playlist").delete().eq("playlist_id", p.Playlist_id));
+        if (selectedPlaylist === p.Playlist_id) {
+          const rest = cache.PLAYLIST.filter((x) => x.Playlist_id !== p.Playlist_id);
+          selectedPlaylist = rest.length ? rest[0].Playlist_id : null;
+        }
+      });
     };
     act.append(up, dl); li.appendChild(act); list.appendChild(li);
   });
@@ -334,13 +339,11 @@ function renderSongs(db, mine) {
   const del = document.createElement("button"); del.className = "btn danger small"; del.type = "button"; del.textContent = "Delete playlist";
   del.onclick = () => {
     if (del.dataset.armed !== "1") { del.dataset.armed = "1"; del.textContent = "Tap again to confirm"; return; }
-    const d = loadDb();
-    d.SONG = d.SONG.filter((s) => s.Playlist_id !== pl.Playlist_id);
-    d.PLAYLIST = d.PLAYLIST.filter((p) => p.Playlist_id !== pl.Playlist_id);
-    saveDb(d);
-    const rest = d.PLAYLIST.filter((p) => p.User_id === currentUser.User_id);
-    selectedPlaylist = rest.length ? rest[0].Playlist_id : null;
-    render();
+    change(async () => {
+      await check(sb.from("playlist").delete().eq("playlist_id", pl.Playlist_id));
+      const rest = cache.PLAYLIST.filter((p) => p.Playlist_id !== pl.Playlist_id);
+      selectedPlaylist = rest.length ? rest[0].Playlist_id : null;
+    });
   };
   head.append(h, meta, del);
   panel.appendChild(head);
@@ -374,9 +377,7 @@ function renderSongs(db, mine) {
         const cancel = document.createElement("button"); cancel.className = "btn ghost small"; cancel.type = "button"; cancel.textContent = "Cancel";
         save.onclick = () => {
           if (!inputs[0].value.trim()) { inputs[0].focus(); return; }
-          const d = loadDb(); const row = d.SONG.find((x) => x.Song_id === s.Song_id);
-          if (row) { row.Song_title = inputs[0].value.trim(); row.Artist = inputs[1].value.trim(); row.Genre = inputs[2].value.trim(); }
-          saveDb(d); render();
+          change(() => check(sb.from("song").update({ song_title: inputs[0].value.trim(), artist: inputs[1].value.trim(), genre: inputs[2].value.trim() }).eq("song_id", s.Song_id)));
         };
         cancel.onclick = () => render();
         inputs.forEach((i) => (i.onkeydown = (e) => { if (e.key === "Enter") save.click(); if (e.key === "Escape") cancel.click(); }));
@@ -385,7 +386,7 @@ function renderSongs(db, mine) {
       const rm = document.createElement("button"); rm.className = "btn danger small"; rm.type = "button"; rm.textContent = "Delete";
       rm.onclick = () => {
         if (rm.dataset.armed !== "1") { rm.dataset.armed = "1"; rm.textContent = "Tap again to confirm"; return; }
-        const d = loadDb(); d.SONG = d.SONG.filter((x) => x.Song_id !== s.Song_id); saveDb(d); render();
+        change(() => check(sb.from("song").delete().eq("song_id", s.Song_id)));
       };
       acts.append(up, rm); td.appendChild(acts); tr.appendChild(td); tb.appendChild(tr);
     });
@@ -399,12 +400,12 @@ function renderSongs(db, mine) {
     '<div><label for="s-artist">Artist</label><input id="s-artist"></div>' +
     '<div><label for="s-genre">Genre</label><input id="s-genre"></div>' +
     '<button class="btn" type="submit">Add song</button>';
-  f.onsubmit = (ev) => {
+  f.onsubmit = async (ev) => {
     ev.preventDefault();
-    const d = loadDb();
-    insert(d, "SONG", { Playlist_id: pl.Playlist_id, Song_title: $("s-title").value.trim(), Artist: $("s-artist").value.trim(), Genre: $("s-genre").value.trim() });
-    saveDb(d); render();
-    $("s-title").focus();
+    const row = { playlist_id: pl.Playlist_id, song_title: $("s-title").value.trim(), artist: $("s-artist").value.trim(), genre: $("s-genre").value.trim() };
+    const btn = f.querySelector("button"); btn.disabled = true;
+    if (await change(() => check(sb.from("song").insert(row)))) $("s-title").focus();
+    btn.disabled = false;
   };
   panel.appendChild(f);
 }
@@ -414,38 +415,38 @@ $("tab-login").onclick = () => setMode("login");
 $("tab-register").onclick = () => setMode("register");
 $("auth-form").onsubmit = async (ev) => {
   ev.preventDefault();
-  if (!(window.crypto && crypto.subtle)) { msg("This browser cannot hash passwords securely, so login is unavailable."); return; }
+  if (!sb) { msg("Could not load Supabase. Check your internet connection and reload."); return; }
   const btn = $("auth-submit"); btn.disabled = true; msg("");
   try {
-    const username = $("f-username").value, password = $("f-password").value;
+    const email = $("f-email").value, password = $("f-password").value;
     if (mode === "register") {
-      await register(username, $("f-email").value, $("f-gender").value, password);
-      setMode("login"); $("f-password").value = "";
-      msg("Account created. Log in to continue.", true);
+      const data = await register($("f-username").value, email, $("f-gender").value, password);
+      if (data.session) { await showApp(data.user); }
+      else { setMode("login"); msg("Check your email to confirm your account, then log in.", true); }
     } else {
-      showApp(await login(username, password));
-      $("f-password").value = "";
+      await showApp(await login(email, password));
     }
+    $("f-password").value = "";
   } catch (e) { msg(e.message); }
   btn.disabled = false;
 };
-$("pl-form").onsubmit = (ev) => {
+$("pl-form").onsubmit = async (ev) => {
   ev.preventDefault();
-  const d = loadDb();
-  const p = insert(d, "PLAYLIST", { User_id: currentUser.User_id, Playlist_name: $("pl-name").value.trim(), Date_created: today() });
-  saveDb(d); selectedPlaylist = p.Playlist_id; $("pl-name").value = ""; render();
+  const name = $("pl-name").value.trim(); if (!name) return;
+  const ok = await change(async () => {
+    const row = await check(sb.from("playlist").insert({ playlist_name: name }).select().single());
+    selectedPlaylist = row.playlist_id;
+  });
+  if (ok) $("pl-name").value = "";
 };
-$("logout").onclick = showAuth;
+$("import").onclick = importOld;
+$("logout").onclick = async () => { if (sb) await sb.auth.signOut(); showAuth(); };
 
 /* ---------- Start ---------- */
 (async function start() {
-  try { await seedDemo(); } catch (e) {}
-  let restored = null;
-  try {
-    const id = Number(sessionStorage.getItem("musiclib.session"));
-    if (id) restored = loadDb().USER.find((u) => u.User_id === id);
-  } catch (e) {}
-  restored ? showApp(restored) : showAuth();
+  let user = null;
+  try { const { data } = await sb.auth.getSession(); user = data.session && data.session.user; } catch (e) {}
+  user ? showApp(user) : showAuth();
 })();
 </script>
 
